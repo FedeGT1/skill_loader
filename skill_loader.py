@@ -1,18 +1,16 @@
 """
-Agent Skill Loader - Azure OpenAI
-Carica una skill folder (formato open standard) e la usa con Azure OpenAI.
+Agent Skill Loader - Pydantic AI + Azure OpenAI
 
 Struttura skill attesa:
-  my-skill/
-    SKILL.md          ← istruzioni principali (con frontmatter YAML)
-    references/       ← file opzionali caricati on-demand
-      extra.md
-      rules.md
+  skills/
+    my-skill/
+      SKILL.md          ← name, description, emoji in frontmatter YAML + istruzioni nel body
+      references/       ← file opzionali
 
 Uso:
-  pip install openai pyyaml python-dotenv
-  python skill_loader.py --skill ./my-skill --user "analizza questo dato: ..."
-  python skill_loader.py --skills-dir ./skills --user "analizza questo dato: ..."
+  uv run skill_loader.py --skill ./skills/traduttore --user "..."
+  uv run skill_loader.py --skills-dir ./skills --user "..."   ← usa l'orchestratore
+  uv run skill_loader.py --skills-dir ./skills --user "..." --dry-run
 """
 
 import os
@@ -20,144 +18,137 @@ import re
 import argparse
 from pathlib import Path
 
-import yaml
 from dotenv import load_dotenv
-from openai import AzureOpenAI
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.azure import AzureProvider
+from pydantic_ai_skills import SkillsCapability
 
 load_dotenv()
 
-AZURE_ENDPOINT    = os.getenv("AZURE_OPENAI_ENDPOINT")
-AZURE_API_KEY     = os.getenv("AZURE_OPENAI_API_KEY")
-AZURE_DEPLOYMENT  = os.getenv("AZURE_OPENAI_DEPLOYMENT")
-AZURE_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2024-02-01")
-
 
 # ---------------------------------------------------------------------------
-# Skill Loader
+# SKILL.md helpers
 # ---------------------------------------------------------------------------
 
-def parse_skill_md(skill_dir: Path) -> dict:
-    skill_md = skill_dir / "SKILL.md"
-    if not skill_md.exists():
-        raise FileNotFoundError(f"SKILL.md non trovato in {skill_dir}")
-
-    raw = skill_md.read_text(encoding="utf-8")
-
-    frontmatter = {}
-    body = raw
-    fm_match = re.match(r"^---\s*\n(.*?)\n---\s*\n(.*)", raw, re.DOTALL)
-    if fm_match:
-        frontmatter = yaml.safe_load(fm_match.group(1)) or {}
-        body = fm_match.group(2).strip()
-
-    return {
-        "name":        frontmatter.get("name", skill_dir.name),
-        "description": frontmatter.get("description", ""),
-        "body":        body,
-        "skill_dir":   skill_dir,
-    }
+def _parse_frontmatter(skill_dir: Path) -> dict:
+    text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    match = re.match(r"^---\s*\n(.*?)\n---", text, re.DOTALL)
+    if not match:
+        return {}
+    result = {}
+    for line in match.group(1).splitlines():
+        if ":" in line:
+            key, _, value = line.partition(":")
+            result[key.strip()] = value.strip()
+    return result
 
 
-def discover_skills(skills_dir: Path) -> list[dict]:
+def _read_skill_body(skill_dir: Path) -> str:
+    text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    match = re.match(r"^---\s*\n.*?\n---\s*\n(.*)", text, re.DOTALL)
+    return match.group(1).strip() if match else text.strip()
+
+
+def list_discovered_skills(directories: list[str]) -> list[Path]:
     skills = []
-    for entry in sorted(skills_dir.iterdir()):
-        if entry.is_dir() and (entry / "SKILL.md").exists():
-            skills.append(parse_skill_md(entry))
-    if not skills:
-        raise ValueError(f"Nessuna skill trovata in {skills_dir}")
+    for d in directories:
+        for entry in sorted(Path(d).iterdir()):
+            if entry.is_dir() and (entry / "SKILL.md").exists():
+                skills.append(entry)
     return skills
 
 
-def load_reference(skill_dir: Path, ref_path: str) -> str:
-    full_path = skill_dir / ref_path
-    if full_path.exists():
-        print(f"  [progressive disclosure] carico riferimento: {ref_path}")
-        return full_path.read_text(encoding="utf-8")
-    else:
-        print(f"  [warn] riferimento non trovato: {ref_path}")
-        return ""
-
-
-def extract_references_from_body(body: str) -> list[str]:
-    return re.findall(r'\(references/([^\)]+)\)', body)
-
-
-def build_system_prompt(skill: dict, user_message: str) -> str:
-    header = (
-        f"## Skill attiva: {skill['name']}\n"
-        f"{skill['description']}\n\n"
-    )
-
-    body = skill["body"]
-
-    references_in_body = extract_references_from_body(body)
-    extra_context = ""
-    for ref_file in references_in_body:
-        keyword = Path(ref_file).stem.replace("_", " ").replace("-", " ")
-        if any(word in user_message.lower() for word in keyword.split()):
-            content = load_reference(skill["skill_dir"], f"references/{ref_file}")
-            if content:
-                extra_context += f"\n\n### Riferimento: {ref_file}\n{content}"
-
-    return header + body + extra_context
+def read_skill_info(skills_dir: Path) -> list[dict]:
+    """Restituisce [{folder, name, description, emoji}] per ogni skill trovata."""
+    result = []
+    for sp in list_discovered_skills([str(skills_dir.resolve())]):
+        fm = _parse_frontmatter(sp)
+        result.append({
+            "folder": sp.name,
+            "name":        fm.get("name", sp.name),
+            "description": fm.get("description", ""),
+            "emoji":       fm.get("emoji", "🤖"),
+        })
+    return result
 
 
 # ---------------------------------------------------------------------------
-# Azure OpenAI calls
+# Agent factories
 # ---------------------------------------------------------------------------
 
-def get_client() -> AzureOpenAI:
-    return AzureOpenAI(
-        azure_endpoint=AZURE_ENDPOINT,
-        api_key=AZURE_API_KEY,
-        api_version=AZURE_API_VERSION,
+def _make_azure_model() -> OpenAIChatModel:
+    provider = AzureProvider(
+        azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
+        api_key=os.getenv("AZURE_OPENAI_API_KEY"),
+        api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-02-01"),
+    )
+    return OpenAIChatModel(os.getenv("AZURE_OPENAI_DEPLOYMENT"), provider=provider)
+
+
+def make_agent(directories: list[str], instructions: str | None = None) -> Agent:
+    """Agent con SkillsCapability — usato per modalità single-skill (--skill)."""
+    return Agent(
+        model=_make_azure_model(),
+        instructions=instructions,
+        capabilities=[SkillsCapability(directories=directories)],
     )
 
 
-def select_skill(skills: list[dict], user_message: str) -> dict:
-    """Prima chiamata LLM: sceglie la skill più adatta basandosi su name+description."""
-    skills_list = "\n".join(
-        f"- {s['name']}: {s['description']}" for s in skills
-    )
-    system = (
-        "Sei un router di skill. Hai a disposizione le seguenti skill:\n\n"
-        f"{skills_list}\n\n"
-        "Rispondi con il nome ESATTO della skill più adatta al messaggio dell'utente. "
-        "Nient'altro: solo il nome, senza punteggiatura."
+def make_sub_agent(skill_dir: Path) -> Agent:
+    """Sub-agent specializzato su una skill: usa il body di SKILL.md come istruzioni."""
+    return Agent(
+        model=_make_azure_model(),
+        instructions=_read_skill_body(skill_dir),
     )
 
-    response = get_client().chat.completions.create(
-        model=AZURE_DEPLOYMENT,
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user",   "content": user_message},
-        ],
-        temperature=0,
-        max_tokens=32,
+
+def make_orchestrator(
+    skills_dir: Path,
+    skill_info: list[dict],
+) -> tuple[Agent, list[str]]:
+    """
+    Crea un orchestratore che scompone la query in sub-task e li delega
+    ai sub-agent giusti tramite il tool run_skill().
+
+    Restituisce (orchestrator, used_skills).
+    La lista used_skills si popola durante l'esecuzione di agent.run().
+    """
+    skills_description = "\n".join(
+        f'- folder="{s["folder"]}"  name="{s["name"]}": {s["description"]}'
+        for s in skill_info
+    )
+    instructions = (
+        "You are an orchestrator agent. "
+        "Analyse the user request, identify all required sub-tasks, "
+        "call run_skill once per sub-task with the matching skill folder, "
+        "then compose all partial results into a single coherent response.\n\n"
+        f"Available skills:\n{skills_description}"
     )
 
-    chosen_name = response.choices[0].message.content.strip()
-    print(f"  [skill router] skill scelta: '{chosen_name}'")
+    used: list[str] = []
+    task_counter = [0]
+    orchestrator = Agent(model=_make_azure_model(), instructions=instructions)
 
-    for skill in skills:
-        if skill["name"].lower() == chosen_name.lower():
-            return skill
+    @orchestrator.tool_plain
+    async def run_skill(skill_folder: str, task: str) -> str:
+        """Execute a sub-task using the skill in the given folder."""
+        task_counter[0] += 1
+        info = next((s for s in skill_info if s["folder"] == skill_folder), None)
+        label = f"{info['emoji']} {info['name']}" if info else skill_folder
+        print(f"  [task {task_counter[0]}] {label} ← {task!r}")
 
-    # fallback: prima skill della lista
-    print(f"  [warn] skill '{chosen_name}' non trovata, uso la prima disponibile")
-    return skills[0]
+        if info and label not in used:
+            used.append(label)
 
+        skill_dir = skills_dir / skill_folder
+        if not skill_dir.is_dir() or not (skill_dir / "SKILL.md").exists():
+            return f"[error] skill folder '{skill_folder}' not found"
 
-def call_azure_openai(system_prompt: str, user_message: str) -> str:
-    response = get_client().chat.completions.create(
-        model=AZURE_DEPLOYMENT,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user",   "content": user_message},
-        ],
-        temperature=0.2,
-    )
-    return response.choices[0].message.content
+        result = await make_sub_agent(skill_dir).run(task)
+        return result.output
+
+    return orchestrator, used
 
 
 # ---------------------------------------------------------------------------
@@ -165,53 +156,59 @@ def call_azure_openai(system_prompt: str, user_message: str) -> str:
 # ---------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="Agent Skill Loader - Azure OpenAI")
+    parser = argparse.ArgumentParser(description="Agent Skill Loader - Pydantic AI + Azure OpenAI")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--skill",       help="Percorso a una singola cartella skill")
-    group.add_argument("--skills-dir",  help="Percorso a una cartella con più skill")
-    parser.add_argument("--user",       required=True, help="Messaggio utente")
-    parser.add_argument("--dry-run",    action="store_true",
-                        help="Stampa il system prompt senza chiamare l'API")
+    group.add_argument("--skill",      help="Percorso a una singola cartella skill")
+    group.add_argument("--skills-dir", help="Percorso a una cartella con più skill (usa l'orchestratore)")
+    parser.add_argument("--user",      required=True, help="Messaggio utente")
+    parser.add_argument("--dry-run",   action="store_true",
+                        help="Mostra le skill disponibili senza chiamare l'API")
     args = parser.parse_args()
 
     if args.skill:
-        skill_dir = Path(args.skill).resolve()
-        print(f"\n📂 Carico skill da: {skill_dir}")
-        skill = parse_skill_md(skill_dir)
-        print(f"✅ Skill trovata: '{skill['name']}'")
-        print(f"   Descrizione: {skill['description']}\n")
-    else:
-        skills_dir = Path(args.skills_dir).resolve()
-        print(f"\n📂 Scopro skill in: {skills_dir}")
-        skills = discover_skills(skills_dir)
-        print(f"✅ {len(skills)} skill trovate: {[s['name'] for s in skills]}\n")
+        skill_path = Path(args.skill).resolve()
+        directories = [str(skill_path.parent)]
+        instructions = (
+            f"The user has pre-selected the skill in the '{skill_path.name}' folder. "
+            "Load and use that skill to handle the request."
+        )
+        print(f"\nSkill: {skill_path.name}  (da {skill_path.parent})")
 
         if args.dry_run:
-            # In dry-run mostra tutte le skill senza chiamare l'API per il routing
-            print("  [dry-run] skip routing, uso la prima skill disponibile")
-            skill = skills[0]
-        else:
-            print("🔀 Seleziono la skill più adatta...")
-            skill = select_skill(skills, args.user)
+            skills = list_discovered_skills(directories)
+            print(f"\n[dry-run] {len(skills)} skill disponibili:")
+            for s in skills:
+                print(f"  - {s.name}/")
+            print(f"\n  (l'agente userà '{skill_path.name}/' tramite instructions)")
+            return
 
-        print(f"✅ Skill selezionata: '{skill['name']}'\n")
-
-    system_prompt = build_system_prompt(skill, args.user)
-
-    if args.dry_run:
+        result = make_agent(directories, instructions).run_sync(args.user)
+        print("\n" + "=" * 60)
+        print("RISPOSTA:")
         print("=" * 60)
-        print("SYSTEM PROMPT (dry-run):")
+        print(result.output)
+
+    else:
+        skills_dir = Path(args.skills_dir).resolve()
+        print(f"\nSkills directory: {skills_dir}")
+        skill_info = read_skill_info(skills_dir)
+
+        if args.dry_run:
+            print(f"\n[dry-run] {len(skill_info)} skill disponibili:")
+            for s in skill_info:
+                print(f"  - {s['emoji']} {s['name']} (folder: {s['folder']})")
+            return
+
+        orchestrator, used_skills = make_orchestrator(skills_dir, skill_info)
+        print("Eseguo l'orchestratore...\n")
+        result = orchestrator.run_sync(args.user)
+
+        if used_skills:
+            print(f"Skill usate: {', '.join(used_skills)}\n")
+        print("\n" + "=" * 60)
+        print("RISPOSTA:")
         print("=" * 60)
-        print(system_prompt)
-        return
-
-    print("🔁 Chiamo Azure OpenAI...")
-    response = call_azure_openai(system_prompt, args.user)
-
-    print("\n" + "=" * 60)
-    print("RISPOSTA:")
-    print("=" * 60)
-    print(response)
+        print(result.output)
 
 
 if __name__ == "__main__":
