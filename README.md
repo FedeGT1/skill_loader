@@ -1,30 +1,43 @@
 # Skills Loader
 
-Micro-framework per costruire agenti AI specializzati tramite **skill folder**: cartelle autonome che contengono istruzioni, contesto e regole per un LLM. Supporta Azure OpenAI.
+Micro-framework per costruire agenti AI specializzati tramite **skill folder**. Ogni skill è una cartella autonoma con istruzioni, contesto e regole per un LLM. Supporta Azure OpenAI tramite [Pydantic AI](https://ai.pydantic.dev/) e [pydantic-ai-skills](https://pypi.org/project/pydantic-ai-skills/).
 
-## Come funziona
+## Architettura
 
-Ogni skill è una cartella con un file `SKILL.md` e una cartella opzionale `references/`. Il loader costruisce il system prompt applicando **progressive disclosure**: carica il contesto in modo incrementale, solo quando serve.
+```
+query utente
+    └── Orchestratore
+            ├── run_skill("traduttore", task) → Sub-agent 🌍
+            └── run_skill("riassuntore", task) → Sub-agent 📝
+                        ↓
+                risposta composta
+```
+
+- **Modalità `--skill`**: carica una singola skill, nessuna orchestrazione.
+- **Modalità `--skills-dir`**: l'orchestratore analizza la query, la scompone in sub-task e delega ognuno al sub-agent specializzato. Supporta query multi-skill in un'unica chiamata.
+
+## Struttura skill
 
 ```
 skills/
-  traduttore/
-    SKILL.md
-    references/
-      style.md
-  riassuntore/
-    SKILL.md
-    references/
-      lunghezza.md
+  mia-skill/
+    SKILL.md          ← obbligatorio
+    references/       ← opzionale, file caricati on-demand
+      extra.md
 ```
 
-### Livelli di progressive disclosure
+`SKILL.md` — frontmatter YAML + istruzioni nel body:
 
-| Livello | Cosa viene caricato | Quando |
-|---------|--------------------|----|
-| 1 | `name` + `description` dal frontmatter | Sempre |
-| 2 | Body completo di `SKILL.md` | Sempre |
-| 3 | File in `references/` | Solo se una keyword del nome file appare nel messaggio utente |
+```markdown
+---
+name: Nome Skill
+description: Descrizione breve (usata dall'orchestratore per scegliere la skill).
+emoji: 🔧
+---
+
+Sei un assistente specializzato in...
+Istruzioni dettagliate per il modello.
+```
 
 ## Setup
 
@@ -37,7 +50,7 @@ uv sync
 cp .env.example .env
 ```
 
-Compila `.env` con le credenziali Azure OpenAI:
+Compila `.env`:
 
 ```env
 AZURE_OPENAI_ENDPOINT=https://il-tuo-hub.openai.azure.com/
@@ -46,69 +59,53 @@ AZURE_OPENAI_DEPLOYMENT=gpt-4o
 AZURE_OPENAI_API_VERSION=2024-08-01-preview
 ```
 
-## Utilizzo
-
-### Skill singola
-
-Punta direttamente a una cartella skill:
+## CLI
 
 ```bash
+# Skill singola (nessuna orchestrazione)
 uv run skill_loader.py --skill ./skills/traduttore --user "Traduci: il cielo è azzurro"
+
+# Multi-skill: l'orchestratore sceglie e compone
+uv run skill_loader.py --skills-dir ./skills --user "Traduci questa frase e poi riassumila"
+
+# Dry-run: mostra le skill disponibili senza chiamare l'API
+uv run skill_loader.py --skills-dir ./skills --user "..." --dry-run
 ```
 
-### Selezione automatica tra più skill
-
-Il loader fa una prima chiamata leggera all'LLM per scegliere la skill più adatta, poi esegue la chiamata principale con il contesto completo:
+## API REST (Swagger)
 
 ```bash
-uv run skill_loader.py --skills-dir ./skills --user "Riassumi questo articolo: ..."
+# Avvia il server
+uv run fastapi dev api.py
+# oppure da PyCharm: tasto ▶ su api.py
 ```
 
-### Dry-run
+Apri **http://127.0.0.1:8000/docs** nel browser.
 
-Stampa il system prompt senza chiamare l'API. Utile per sviluppare e debuggare nuove skill:
+| Endpoint | Descrizione |
+|----------|-------------|
+| `GET /skills` | Elenca le skill disponibili |
+| `POST /chat` | Invia un messaggio; l'orchestratore sceglie e combina le skill |
 
-```bash
-uv run skill_loader.py --skills-dir ./skills --user "il tuo messaggio" --dry-run
-```
+Esempio risposta `/chat`:
 
-## Creare una nuova skill
-
-1. Crea una cartella in `skills/`:
-
-```
-skills/
-  mia-skill/
-    SKILL.md
-    references/      ← opzionale
-      extra.md
-```
-
-2. Scrivi `SKILL.md` con frontmatter YAML e istruzioni nel body:
-
-```markdown
----
-name: Nome Skill
-description: Descrizione breve usata dal router per scegliere la skill giusta.
----
-
-Sei un assistente specializzato in...
-Istruzioni dettagliate per il modello.
-
-Per regole aggiuntive consulta: [regole](references/extra.md)
-```
-
-3. I link a `references/` devono usare il formato `[testo](references/nomefile.md)`. Il file viene caricato automaticamente se una keyword del nome file appare nel messaggio utente.
-
-4. Testa con dry-run prima di fare chiamate reali:
-
-```bash
-uv run skill_loader.py --skill ./skills/mia-skill --user "messaggio di prova" --dry-run
+```json
+{
+  "skills_used": ["🌍 Traduttore IT-EN", "📝 Riassuntore"],
+  "response": "..."
+}
 ```
 
 ## Skill incluse
 
-| Skill | Descrizione |
-|-------|-------------|
-| `traduttore` | Traduce testi dall'italiano all'inglese |
-| `riassuntore` | Riassume testi estraendo i punti chiave in bullet list |
+| Folder | Skill | Descrizione |
+|--------|-------|-------------|
+| `traduttore` | 🌍 Traduttore IT-EN | Traduce testi dall'italiano all'inglese |
+| `riassuntore` | 📝 Riassuntore | Riassume testi estraendo i punti chiave |
+
+## Aggiungere una skill
+
+1. Crea `skills/mia-skill/SKILL.md` con frontmatter e istruzioni.
+2. Aggiungi `emoji: 🔧` nel frontmatter (opzionale, default 🤖).
+3. Verifica con dry-run: `uv run skill_loader.py --skills-dir ./skills --user "test" --dry-run`
+4. L'orchestratore la rileva e la usa automaticamente.
